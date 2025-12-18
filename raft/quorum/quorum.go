@@ -55,4 +55,7 @@ const (
 	VoteLost
 	// VoteWon indicates that the quorum has voted "yes".
 	VoteWon
+	// VoteSplit indicates that the leader only received votes from exactly half of the
+	// nodes in the cluster.
+	VoteSplit
 )

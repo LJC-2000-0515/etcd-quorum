@@ -14,7 +14,11 @@
 
 package raft
 
-import pb "go.etcd.io/raft/v3/raftpb"
+import (
+	"log"
+
+	pb "go.etcd.io/raft/v3/raftpb"
+)
 
 // ReadState provides state for read only query.
 // It's caller's responsibility to call ReadIndex first before getting
@@ -60,6 +64,7 @@ func (ro *readOnly) addRequest(index uint64, m pb.Message) {
 	}
 	ro.pendingReadIndex[s] = &readIndexStatus{index: index, req: m, acks: make(map[uint64]bool)}
 	ro.readIndexQueue = append(ro.readIndexQueue, s)
+	log.Printf("Readonly Request Added, Index: %d, req from : %d", index, m.From)
 }
 
 // recvAck notifies the readonly struct that the raft state machine received

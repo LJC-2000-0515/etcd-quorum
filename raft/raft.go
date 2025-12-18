@@ -286,6 +286,9 @@ type Config struct {
 
 	// raft state tracer
 	TraceLogger TraceLogger
+
+	// Can be quorumd disk or third party IP Quorums
+	QuorumProvider quorum.QuorumProvider
 }
 
 func (c *Config) validate() error {
@@ -432,6 +435,8 @@ type raft struct {
 	pendingReadIndexMessages []pb.Message
 
 	traceLogger TraceLogger
+
+	quorumProvider quorum.QuorumProvider
 }
 
 func newRaft(c *Config) *raft {
@@ -462,6 +467,7 @@ func newRaft(c *Config) *raft {
 		disableConfChangeValidation: c.DisableConfChangeValidation,
 		stepDownOnRemoval:           c.StepDownOnRemoval,
 		traceLogger:                 c.TraceLogger,
+		quorumProvider:              c.QuorumProvider,
 	}
 
 	traceInitState(r)
@@ -896,6 +902,11 @@ func (r *raft) becomeFollower(term uint64, lead uint64) {
 	r.state = StateFollower
 	r.logger.Infof("%x became follower at term %d", r.id, r.Term)
 
+	if r.quorumProvider.IsReserved() {
+		r.quorumProvider.Release()
+		r.logger.Infof("%x released quorum device at term %d after becoming follower, quorumDisk state: %b", r.id, r.Term, r.quorumProvider.IsReserved())
+	}
+
 	traceBecomeFollower(r)
 }
 
@@ -1080,6 +1091,22 @@ func (r *raft) poll(id uint64, t pb.MessageType, v bool) (granted int, rejected 
 	}
 	r.trk.RecordVote(id, v)
 	return r.trk.TallyVotes()
+}
+
+func (r *raft) reserveQuorumDevice() bool {
+	if r.quorumProvider == nil {
+		return false
+	}
+
+	res, _ := r.quorumProvider.Reserve()
+	r.logger.Infof("Try to reserve quorum device, reserved result: %v", res)
+	return res
+}
+
+func (r *raft) releaseQuorumDevice() {
+	if r.quorumProvider != nil {
+		r.quorumProvider.Release()
+	}
 }
 
 func (r *raft) Step(m pb.Message) error {
@@ -1284,6 +1311,7 @@ func stepLeader(r *raft, m pb.Message) error {
 		})
 		return nil
 	case pb.MsgProp:
+		r.logger.Infof("%x received MsgProp as leader from %x, content: %v", r.id, m.From, m.Entries)
 		if len(m.Entries) == 0 {
 			r.logger.Panicf("%x stepped empty MsgProp", r.id)
 		}
@@ -1345,6 +1373,7 @@ func stepLeader(r *raft, m pb.Message) error {
 		return nil
 	case pb.MsgReadIndex:
 		// only one voting member (the leader) in the cluster
+		r.logger.Infof("Received MsgReadIndex")
 		if r.trk.IsSingleton() {
 			if resp := r.responseToReadIndexReq(m, r.raftLog.committed); resp.To != None {
 				r.send(resp)
@@ -1355,6 +1384,7 @@ func stepLeader(r *raft, m pb.Message) error {
 		// Postpone read only request when this leader has not committed
 		// any log entry at its term.
 		if !r.committedEntryInCurrentTerm() {
+			r.logger.Infof("%x postponing read index request from %x since leader has not yet committed an entry at term %d", r.id, m.From, r.Term)
 			r.pendingReadIndexMessages = append(r.pendingReadIndexMessages, m)
 			return nil
 		}
@@ -1594,12 +1624,14 @@ func stepLeader(r *raft, m pb.Message) error {
 		}
 
 		if r.trk.Voters.VoteResult(r.readOnly.recvAck(m.From, m.Context)) != quorum.VoteWon {
+			r.logger.Info("Checking vote result in heartbeat response")
 			return nil
 		}
 
 		rss := r.readOnly.advance(m)
 		for _, rs := range rss {
 			if resp := r.responseToReadIndexReq(rs.req, rs.index); resp.To != None {
+				r.logger.Infof("Responding to read index request from %x with index %d", resp.To, rs.index)
 				r.send(resp)
 			}
 		}
@@ -1690,7 +1722,7 @@ func stepCandidate(r *raft, m pb.Message) error {
 		r.handleSnapshot(m)
 	case myVoteRespType:
 		gr, rj, res := r.poll(m.From, m.Type, !m.Reject)
-		r.logger.Infof("%x has received %d %s votes and %d vote rejections", r.id, gr, m.Type, rj)
+		r.logger.Infof("%x has received %d %s votes and %d vote rejections, current result: %v", r.id, gr, m.Type, rj)
 		switch res {
 		case quorum.VoteWon:
 			if r.state == StatePreCandidate {
@@ -1698,11 +1730,23 @@ func stepCandidate(r *raft, m pb.Message) error {
 			} else {
 				r.becomeLeader()
 				r.bcastAppend()
+				// We had won the election, so we no longer need to hold onto the
+				// quorum device, if we had it reserved.
+				if r.quorumProvider.IsReserved() {
+					r.quorumProvider.Release()
+					r.logger.Infof("%x released quorum device at term %d after winning election, quorumDisk state: %b", r.id, r.Term, r.quorumProvider.IsReserved())
+				}
 			}
 		case quorum.VoteLost:
 			// pb.MsgPreVoteResp contains future term of pre-candidate
 			// m.Term > r.Term; reuse r.Term
 			r.becomeFollower(r.Term, None)
+		case quorum.VoteSplit:
+			reserved := r.reserveQuorumDevice()
+			r.logger.Infof("%x try to reserve quorum device at term %d, result: %v", r.id, r.Term, reserved)
+			if reserved {
+				r.becomeLeader()
+			}
 		}
 	case pb.MsgTimeoutNow:
 		r.logger.Debugf("%x [term %d state %v] ignored MsgTimeoutNow from %x", r.id, r.Term, r.state, m.From)
@@ -2143,14 +2187,31 @@ func sendMsgReadIndexResponse(r *raft, m pb.Message) {
 	// thinking: use an internally defined context instead of the user given context.
 	// We can express this in terms of the term and index instead of a user-supplied value.
 	// This would allow multiple reads to piggyback on the same message.
+	r.logger.Info("sendMsgReadIndexReponse, %v", m)
 	switch r.readOnly.option {
 	// If more than the local vote is needed, go through a full broadcast.
 	case ReadOnlySafe:
+		r.logger.Info("ReadOnlySafe")
 		r.readOnly.addRequest(r.raftLog.committed, m)
 		// The local node automatically acks the request.
 		r.readOnly.recvAck(r.id, m.Entries[0].Data)
 		r.bcastHeartbeatWithCtx(m.Entries[0].Data)
+		// Fake heartbeat response for self.
+		if r.quorumProvider.IsReserved() {
+			m_prime := pb.Message{
+				From:    m.From,
+				Context: m.Entries[0].Data,
+			}
+			rss := r.readOnly.advance(m_prime)
+			for _, rs := range rss {
+				if resp := r.responseToReadIndexReq(rs.req, rs.index); resp.To != None {
+					r.logger.Infof("Responding to read index request from %x with index %d", resp.To, rs.index)
+					r.send(resp)
+				}
+			}
+		}
 	case ReadOnlyLeaseBased:
+		r.logger.Info("ReadOnlyLeaseBased")
 		if resp := r.responseToReadIndexReq(m, r.raftLog.committed); resp.To != None {
 			r.send(resp)
 		}

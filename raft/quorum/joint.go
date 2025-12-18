@@ -62,6 +62,11 @@ func (c JointConfig) VoteResult(votes map[uint64]bool) VoteResult {
 	r1 := c[0].VoteResult(votes)
 	r2 := c[1].VoteResult(votes)
 
+	if len(c[1]) == 0 {
+		// If there's no second config, the result is just that of the first.
+		return r1
+	}
+
 	if r1 == r2 {
 		// If they agree, return the agreed state.
 		return r1

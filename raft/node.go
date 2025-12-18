@@ -606,5 +606,6 @@ func (n *node) ForgetLeader(ctx context.Context) error {
 }
 
 func (n *node) ReadIndex(ctx context.Context, rctx []byte) error {
+	n.rn.raft.logger.Infof("Node %x ReadIndex requested with rctx %v", n.rn.raft.id, rctx)
 	return n.step(ctx, pb.Message{Type: pb.MsgReadIndex, Entries: []pb.Entry{{Data: rctx}}})
 }

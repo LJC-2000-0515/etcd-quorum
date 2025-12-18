@@ -16,6 +16,7 @@ package tracker
 
 import (
 	"fmt"
+	"log"
 	"slices"
 	"strings"
 
@@ -213,8 +214,14 @@ func (p *ProgressTracker) QuorumActive() bool {
 		}
 		votes[id] = pr.RecentActive
 	})
+	quorumWon := p.Voters.VoteResult(votes) == quorum.VoteWon
+	quorumSplitQDReserved := p.Voters.VoteResult(votes) == quorum.VoteSplit && quorum.IsQuorumDeviceReserved()
+	if quorumWon && quorum.IsQuorumDeviceReserved() {
+		log.Printf("Quorum won and quorum device is reserved, releasing quorum device")
+		quorum.QuorumProviderInstance.Release()
+	}
 
-	return p.Voters.VoteResult(votes) == quorum.VoteWon
+	return quorumWon || quorumSplitQDReserved
 }
 
 // VoterNodes returns a sorted slice of voters.

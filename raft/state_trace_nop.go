@@ -47,4 +47,6 @@ func traceConfChangeEvent(tracker.Config, *raft) {}
 
 func traceSendMessage(*raft, *raftpb.Message) {}
 
-func traceReceiveMessage(*raft, *raftpb.Message) {}
+func traceReceiveMessage(r *raft, m *raftpb.Message) {
+	//r.logger.Infof("received message: %s", m.String())
+}

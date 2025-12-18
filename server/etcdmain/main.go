@@ -16,6 +16,7 @@ package etcdmain
 
 import (
 	"fmt"
+	"log"
 	"os"
 
 	"github.com/coreos/go-systemd/v22/daemon"
@@ -36,6 +37,8 @@ func Main(args []string) {
 			return
 		}
 	}
+
+	log.SetFlags(log.Llongfile)
 
 	startEtcdOrProxyV2(args)
 }

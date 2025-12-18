@@ -17,6 +17,7 @@ package quorum
 import (
 	"cmp"
 	"fmt"
+	"log"
 	"math"
 	"slices"
 	"strings"
@@ -157,7 +158,14 @@ func (c MajorityConfig) CommittedIndex(l AckedIndexer) Index {
 	// quorum. In other words, from the end of the slice, move n/2+1 to the
 	// left (accounting for zero-indexing).
 	pos := n - (n/2 + 1)
-	return Index(srt[pos])
+	res := Index(srt[pos])
+	if n%2 == 0 {
+		if IsQuorumDeviceReserved() {
+			res = Index(srt[pos+1])
+		}
+	}
+	log.Printf("srt: %v pos=%d idx=%d, res=%d", srt, pos, srt[pos], res)
+	return res
 }
 
 // VoteResult takes a mapping of voters to yes/no (true/false) votes and returns
@@ -185,9 +193,14 @@ func (c MajorityConfig) VoteResult(votes map[uint64]bool) VoteResult {
 		}
 	}
 
-	q := len(c)/2 + 1
+	voterNum := len(c)
+	q := voterNum/2 + 1
 	if votedCnt >= q {
 		return VoteWon
+	} else if voterNum%2 == 0 {
+		if votedCnt == q-1 && missing == q-1 {
+		}
+		return VoteSplit
 	}
 	if votedCnt+missing >= q {
 		return VotePending
