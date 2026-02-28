@@ -36,3 +36,5 @@ replace (
 	go.etcd.io/etcd/tests/v3 => ./FORBIDDEN_DEPENDENCY
 	go.etcd.io/etcd/v3 => ./FORBIDDEN_DEPENDENCY
 )
+
+replace go.etcd.io/raft/v3 => ../../raft

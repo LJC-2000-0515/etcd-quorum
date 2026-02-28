@@ -85,10 +85,10 @@ replace (
 	go.etcd.io/etcd/pkg/v3 => ../pkg
 )
 
-// Bad imports are sometimes causing attempts to pull that code.
-// This makes the error more explicit.
-replace go.etcd.io/etcd => ./FORBIDDEN_DEPENDENCY
-
-replace go.etcd.io/tests/v3 => ./FORBIDDEN_DEPENDENCY
+// // Bad imports are sometimes causing attempts to pull that code.
+// // This makes the error more explicit.
+// replace go.etcd.io/etcd => ./FORBIDDEN_DEPENDENCY
+//
+// replace go.etcd.io/tests/v3 => ./FORBIDDEN_DEPENDENCY
 
 replace go.etcd.io/raft/v3 => ../raft

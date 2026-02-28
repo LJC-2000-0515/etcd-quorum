@@ -288,7 +288,6 @@ func StartEtcd(inCfg *Config) (e *Etcd, err error) {
 	if err = e.serveMetrics(); err != nil {
 		return e, err
 	}
-
 	e.cfg.logger.Info(
 		"now serving peer/client/metrics",
 		zap.String("local-member-id", e.Server.MemberID().String()),

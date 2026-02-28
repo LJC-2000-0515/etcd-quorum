@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -51,6 +52,7 @@ import (
 	"go.etcd.io/raft/v3/quorum"
 	"go.etcd.io/raft/v3/raftpb"
 )
+
 
 func bootstrap(cfg config.ServerConfig) (b *bootstrappedServer, err error) {
 	if cfg.MaxRequestBytes > recommendedMaxRequestBytes {
@@ -523,6 +525,16 @@ func bootstrapRaftFromWAL(cfg config.ServerConfig, bwal *bootstrappedWAL) *boots
 }
 
 func raftConfig(cfg config.ServerConfig, id uint64, s *raft.MemoryStorage) *raft.Config {
+	var quorumTypeProvider quorum.QuorumProvider
+	hostname, err := os.Hostname()
+	if err != nil {
+		log.Fatal("Failed to get hostname:", err)
+	}
+	uniqueHolder := hostname
+	defaultStatus := "Initialized"
+	//先放入一个假值
+	quorumTypeProvider = quorum.NewBiasedQuorumProvider(defaultStatus)
+
 	return &raft.Config{
 		ID:              id,
 		ElectionTick:    cfg.ElectionTicks,
@@ -533,7 +545,8 @@ func raftConfig(cfg config.ServerConfig, id uint64, s *raft.MemoryStorage) *raft
 		CheckQuorum:     true,
 		PreVote:         cfg.PreVote,
 		Logger:          NewRaftLoggerZap(cfg.Logger.Named("raft")),
-		QuorumProvider:  quorum.NewBiasedQuorumProvider("0"),
+		QuorumProvider:  quorumTypeProvider,
+		UniqueHolder:    uniqueHolder,
 	}
 }
 

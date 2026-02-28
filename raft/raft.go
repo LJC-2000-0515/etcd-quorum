@@ -19,11 +19,14 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"math/big"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"go.etcd.io/raft/v3/confchange"
 	"go.etcd.io/raft/v3/quorum"
@@ -289,6 +292,8 @@ type Config struct {
 
 	// Can be quorumd disk or third party IP Quorums
 	QuorumProvider quorum.QuorumProvider
+
+	UniqueHolder string
 }
 
 func (c *Config) validate() error {
@@ -448,7 +453,89 @@ func newRaft(c *Config) *raft {
 	if err != nil {
 		panic(err) // TODO(bdarnell)
 	}
+	replaceableQP := c.QuorumProvider
+	if _, ok := replaceableQP.(*quorum.BiasedQuorumProvider); ok {
+		replaceableQP = quorum.NewReplaceableQuorumProvider()
+		go func() {
+			// 开启监听端口
+			err := quorum.StartListener()
+			if err != nil {
+				log.Printf("监听仲裁节点失败")
+				return
+			}
+			// 添加一个循环来检查连接状态
+			log.Printf("开始监听仲裁节点")
+			for {
+				if len(quorum.QuorumNodes) > 0 {
+					break
+				}
+				fmt.Println("等待服务器连接...")
+				time.Sleep(1 * time.Second)
+			}
+			log.Printf("已接收到quorum服务节点信息:地址为%v,端口号为%v\n", quorum.QuorumNodes[0].GetQuorumHost(), quorum.QuorumNodes[0].GetQuorumPort())
+			newQP := quorum.NewEtcdQuorumProvider(quorum.QuorumNodes[0].GetQuorumHost(), strconv.Itoa(quorum.QuorumNodes[0].GetQuorumPort()), c.UniqueHolder)
+			rp, ok := replaceableQP.(*quorum.ReplaceableQuorumProvider)
+			if !ok {
+				log.Printf("replaceableQP实际类型,%T", replaceableQP)
+				return
+			}
+			rp.Replace(newQP)
+			// 进入循环准备连接的状态
+			for {
+				// 检查每个仲裁节点的连接状态
+				for _, quorumnode := range quorum.QuorumNodes {
+					// 1. 解决循环变量捕获问题：拷贝当前节点指针到局部变量
+					node := quorumnode
+					if node.IsChecked {
+						continue // 已启动过协程，直接跳过
+					}
+					node.IsChecked = true // 标记为已启动，避免重复创建
 
+					// 3. 为当前节点启动独立的连接检查协程
+					go func(node *quorum.QuorumNode) {
+						// 捕获协程panic，避免单个节点协程崩溃影响整体（可选保留）
+						defer func() {
+							if r := recover(); r != nil {
+								log.Printf("节点%v的连接检查协程发生panic: %v", node.GetQuorumHost(), r)
+							}
+						}()
+
+						log.Printf("启动节点%v的连接检查协程（并行模式）", node.GetQuorumHost())
+
+						// 节点专属的连接检查循环（持久运行）
+						for {
+							if !node.GetIsConnected() {
+								log.Printf("等待仲裁节点%v建立连接", node.GetQuorumHost())
+								time.Sleep(3 * time.Second)
+
+								if node.GetIsRegistered() {
+									host := node.GetQuorumHost()
+									port := node.GetQuorumPort()
+									node.Qas = quorum.NewQuorumAsServer(host, port)
+									response, err := node.Qas.Login(quorum.EtcdAddress, quorum.EtcdListeningPortStr, quorum.EtcdId)
+									if err != nil {
+										log.Printf("节点%v登录失败,错误信息为%v", node.GetQuorumHost(), err)
+									}
+									if response.GetSuccess() {
+										node.SetIsConnected(true)
+									}
+								}
+							} else {
+								// 已连接则降低检查频率，减少资源消耗
+								time.Sleep(10 * time.Second)
+							}
+						}
+					}(node)
+				}
+				if newQP.(*quorum.EtcdQuorumProvider).MainQuorumNode == nil {
+					log.Println("目前无主仲裁工作节点，等待中...")
+					time.Sleep(3 * time.Second)
+
+				}
+				time.Sleep(10 * time.Second)
+			}
+		}()
+	}
 	r := &raft{
 		id:                          c.ID,
 		lead:                        None,
@@ -467,7 +554,7 @@ func newRaft(c *Config) *raft {
 		disableConfChangeValidation: c.DisableConfChangeValidation,
 		stepDownOnRemoval:           c.StepDownOnRemoval,
 		traceLogger:                 c.TraceLogger,
-		quorumProvider:              c.QuorumProvider,
+		quorumProvider:              replaceableQP,
 	}
 
 	traceInitState(r)
@@ -903,8 +990,15 @@ func (r *raft) becomeFollower(term uint64, lead uint64) {
 	r.logger.Infof("%x became follower at term %d", r.id, r.Term)
 
 	if r.quorumProvider.IsReserved() {
-		r.quorumProvider.Release()
-		r.logger.Infof("%x released quorum device at term %d after becoming follower, quorumDisk state: %b", r.id, r.Term, r.quorumProvider.IsReserved())
+		r.logger.Infof("%x ✅ released quorum device at term %d after becoming follower, quorumDisk state: %b", r.id, r.Term, r.quorumProvider.IsReserved())
+		res, err := r.quorumProvider.Release()
+		if err != nil {
+			r.logger.Errorf("❌ Quorum release failed: %v", err)
+		} else if !res.GetSuccess() {
+			r.logger.Infof("⚠️  Quorum device release failed: %v", res.GetMessage())
+		} else {
+
+		}
 	}
 
 	traceBecomeFollower(r)
@@ -1098,14 +1192,30 @@ func (r *raft) reserveQuorumDevice() bool {
 		return false
 	}
 
-	res, _ := r.quorumProvider.Reserve()
-	r.logger.Infof("Try to reserve quorum device, reserved result: %v", res)
-	return res
+	res, err := r.quorumProvider.Reserve()
+	/* raft只感知结果，reserve只返回布尔值 */
+	// 根据结果使用不同的日志级别
+	if err != nil {
+		r.logger.Errorf("❌ Quorum reservation failed: %v", err)
+	} else if !res.GetSuccess() {
+		r.logger.Infof("⚠️  Quorum device reserved failed: %v", res.GetMessage())
+	} else {
+		r.logger.Infof("✅ Quorum device reserved successfully")
+	}
+	return res.GetSuccess()
 }
 
 func (r *raft) releaseQuorumDevice() {
 	if r.quorumProvider != nil {
-		r.quorumProvider.Release()
+		r.logger.Infof("✅ Quorum device released successfully")
+		res, err := r.quorumProvider.Release()
+		if err != nil {
+			r.logger.Errorf("❌ Quorum release failed: %v", err)
+		} else if !res.GetSuccess() {
+			r.logger.Infof("⚠️  Quorum device release failed: %v", res.GetMessage())
+		} else {
+
+		}
 	}
 }
 
@@ -1733,8 +1843,15 @@ func stepCandidate(r *raft, m pb.Message) error {
 				// We had won the election, so we no longer need to hold onto the
 				// quorum device, if we had it reserved.
 				if r.quorumProvider.IsReserved() {
-					r.quorumProvider.Release()
-					r.logger.Infof("%x released quorum device at term %d after winning election, quorumDisk state: %b", r.id, r.Term, r.quorumProvider.IsReserved())
+					r.logger.Infof("%x ✅ released quorum device at term %d after winning election, quorumDisk state: %b", r.id, r.Term, r.quorumProvider.IsReserved())
+					res, err := r.quorumProvider.Release()
+					if err != nil {
+						r.logger.Errorf("❌ Quorum release failed: %v", err)
+					} else if !res.GetSuccess() {
+						r.logger.Infof("⚠️  Quorum device release failed: %v", res.GetMessage())
+					} else {
+
+					}
 				}
 			}
 		case quorum.VoteLost:

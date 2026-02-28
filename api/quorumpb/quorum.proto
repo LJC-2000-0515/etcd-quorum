@@ -1,0 +1,86 @@
+syntax = "proto3";
+
+package nmcs.quorum;
+
+option go_package = ".;quorumpb";
+
+
+service QuorumService {
+  rpc AcquireLock(LockRequest) returns (LockResponse) {}
+  rpc ReleaseLock(LockRequest) returns (LockResponse) {}
+  rpc Login(LoginRequest) returns (LoginResponse) {}
+  rpc Logout(LogoutRequest) returns (LogoutResponse) {}
+  rpc AddNode(AddNodeRequest) returns (AddNodeResponse) {}
+  rpc RemoveNode(RemoveNodeRequest) returns (RemoveNodeResponse) {}
+  rpc Register (RegisterRequest) returns (RegisterResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+}
+
+message LockRequest {
+  string resource_id = 1;
+  string client_etcd_id = 2;
+}
+
+message LockResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+message LoginRequest {
+  string client_etcd_id = 1;
+  string client_etcd_address = 2;
+  string client_etcd_port = 3;
+}
+
+message LoginResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+message LogoutRequest {
+  string client_etcd_id = 1;
+}
+
+message LogoutResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+message AddNodeRequest {
+  string node_address = 1;
+  string node_port = 2;
+}
+
+message AddNodeResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+message RemoveNodeRequest {
+  string node_address = 1;
+  string node_port = 2;
+}
+
+message RemoveNodeResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+message RegisterRequest {
+  string server_quorum_id = 1;
+  string server_quorum_host = 2;
+  int32 server_quorum_port = 3;
+}
+
+message RegisterResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+message HeartbeatRequest {
+  string server_quorum_id = 1;
+}
+
+message HeartbeatResponse {
+  string client_etcd_id = 1;
+}

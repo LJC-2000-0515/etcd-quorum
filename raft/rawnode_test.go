@@ -1052,11 +1052,6 @@ func benchmarkRawNodeImpl(b *testing.B, peers ...uint64) {
 	rn.Campaign()
 	stabilize()
 
-	if debug {
-		// nolint:staticcheck
-		b.N = 1
-	}
-
 	var applied uint64
 	for i := 0; i < b.N; i++ {
 		if err := rn.Propose([]byte("foo")); err != nil {
