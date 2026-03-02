@@ -5,10 +5,15 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	pb "go.etcd.io/etcd/api/v3/quorumpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/api/v3/etcdserverpb"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	"google.golang.org/grpc"
 )
 
@@ -145,11 +150,10 @@ func (s *discoveryServer) Register(
 				// 步骤2：构造KV的Key和Value
 				// 使用 quorum 包的全局变量获取本机的 Member ID
 				log.Printf("获取到本机etcd Member ID：%d（十六进制：%x）", LocalMemberID, LocalMemberID)
-				// Key格式：/quorum/conns/${etcduid}/add/${host}
-				etcdKey := fmt.Sprintf("/quorum/conns/%d/add/%s", LocalMemberID, host)
-				// Value可根据你的需求定义，示例：存储节点完整地址+UID
-				etcdValue := fmt.Sprintf("host:%s,port:%d,uid:%d,registered_at:%s",
-					host, port, LocalMemberID, time.Now().Format(time.RFC3339))
+			// Key格式：/quorum/conns/${etcduid}/add/${host}
+			etcdKey := fmt.Sprintf("/quorum/conns/%d/add/%s", LocalMemberID, host)
+			// Value设置为写入时的时间戳
+			etcdValue := time.Now().Format("2006-01-02 15:04:05.000")
 
 				// 步骤3：写入etcd（带超时控制）
 				putCtx, putCancel := context.WithTimeout(ctx, etcdPutTimeout)
@@ -161,6 +165,8 @@ func (s *discoveryServer) Register(
 				} else {
 					log.Printf("向etcd写入KV成功，节点%s，Key：%s，etcd版本号：%d",
 						host, etcdKey, putResp.Header.Revision)
+					// 写入KV成功后，读取所有KV数据并显示，同时获取集群成员列表
+					ReadAndDisplayQuorumKeys(context.Background())
 				}
 			}
 		}
@@ -171,6 +177,189 @@ func (s *discoveryServer) Register(
 		Success: success,
 		Message: message,
 	}, nil
+}
+
+// ReadAndDisplayQuorumKeys 读取所有/quorum/conns相关的KV并显示，同时获取集群成员列表
+func ReadAndDisplayQuorumKeys(ctx context.Context) {
+	// 创建etcd客户端
+	etcdClient, err := clientv3.New(clientv3.Config{
+		Endpoints:   etcdEndpoints,
+		DialTimeout: etcdDialTimeout,
+	})
+	if err != nil {
+		log.Printf("创建etcd客户端失败，无法读取KV：%v", err)
+		return
+	}
+	defer etcdClient.Close()
+
+	log.Println("========== 开始读取KV数据 ==========")
+
+	// 1. 读取所有 /quorum/conns/*/add/* 的key（过滤掉remove）
+	addPrefix := "/quorum/conns/"
+	addResp, err := etcdClient.Get(ctx, addPrefix, clientv3.WithPrefix())
+	if err != nil {
+		log.Printf("读取KV失败：%v", err)
+	} else {
+		// 分离add和remove类型的key，直接使用range遍历
+		log.Printf("--- 找到 %d 个 /quorum/conns/* 相关的KV ---", len(addResp.Kvs))
+
+		addCount := 0
+		removeCount := 0
+		for _, kv := range addResp.Kvs {
+			key := string(kv.Key)
+			if strings.Contains(key, "/remove/") {
+				removeCount++
+				log.Printf("  [remove] Key: %s, Value: %s", key, string(kv.Value))
+			} else if strings.Contains(key, "/add/") {
+				addCount++
+				log.Printf("  [add] Key: %s, Value: %s", key, string(kv.Value))
+			}
+		}
+		log.Printf("汇总: add类型=%d个, remove类型=%d个", addCount, removeCount)
+	}
+
+	// 3. 获取集群中所有成员的MemberID
+	log.Println("--- 获取集群成员列表 ---")
+	clusterResp, err := etcdClient.MemberList(ctx)
+	if err != nil {
+		log.Printf("获取集群成员列表失败：%v", err)
+	} else {
+		log.Printf("集群中共有 %d 个成员:", len(clusterResp.Members))
+		for _, member := range clusterResp.Members {
+			log.Printf("  MemberID: %d (十六进制: 0x%x), Name: %s, ClientURLs: %v, PeerURLs: %v",
+				member.ID, member.ID, member.Name, member.ClientURLs, member.PeerURLs)
+		}
+	}
+
+	log.Println("========== KV数据读取完成 ==========")
+
+	// 分析共有连接
+	AnalyzeMemberConnections(ctx, addResp.Kvs, clusterResp.Members)
+}
+
+// AnalyzeMemberConnections 分析每个成员的当前连接状态
+func AnalyzeMemberConnections(ctx context.Context, kvs []*mvccpb.KeyValue, members []*etcdserverpb.Member) {
+	if len(members) == 0 {
+		log.Println("无可用集群成员，跳过分析")
+		return
+	}
+
+	// 创建memberID到member的映射
+	memberIDMap := make(map[uint64]*etcdserverpb.Member)
+	for _, m := range members {
+		memberIDMap[m.ID] = m
+	}
+
+	// 为每个成员维护其当前保持的连接 (host -> timestamp)
+	memberConnections := make(map[uint64]map[string]time.Time)
+
+	for _, kv := range kvs {
+		key := string(kv.Key)
+		value := string(kv.Value)
+
+		// 解析key格式: /quorum/conns/{memberid}/add/{host} 或 /quorum/conns/{memberid}/remove/{host}
+		parts := strings.Split(key, "/")
+		if len(parts) < 5 {
+			continue
+		}
+
+		// parts: ["", "quorum", "conns", "{memberid}", "{add|remove}", "{host}"]
+		memberIDStr := parts[3]
+		memberID, err := strconv.ParseUint(memberIDStr, 10, 64)
+		if err != nil {
+			continue
+		}
+
+		// 只处理集群成员相关的KV
+		if _, exists := memberIDMap[memberID]; !exists {
+			continue
+		}
+
+		action := parts[4] // "add" 或 "remove"
+		host := parts[5]
+
+		// 解析时间戳
+		timestamp, err := time.Parse("2006-01-02 15:04:05.000", value)
+		if err != nil {
+			continue
+		}
+
+		// 初始化成员的连接map
+		if _, exists := memberConnections[memberID]; !exists {
+			memberConnections[memberID] = make(map[string]time.Time)
+		}
+
+		if action == "add" {
+			// 添加连接
+			memberConnections[memberID][host] = timestamp
+		} else if action == "remove" {
+			// 移除连接：如果存在且时间戳更新
+			if existingTime, exists := memberConnections[memberID][host]; exists {
+				if timestamp.After(existingTime) {
+					delete(memberConnections[memberID], host)
+				}
+			}
+		}
+	}
+
+	// 输出每个成员的当前连接
+	log.Println("========== 各成员当前保持的连接 ==========")
+	for memberID, conns := range memberConnections {
+		log.Printf("  成员 %d: %v", memberID, conns)
+	}
+
+	// ========== 找到被所有成员都连接的quorum（交集）==========
+	quorumIntersection := findQuorumIntersection(memberConnections, memberIDMap)
+
+	// 对交集结果进行排序，并选择最健康的仲裁服务host
+	if len(quorumIntersection) > 0 {
+		// 按字节序排序
+		sortedHosts := make([]string, 0, len(quorumIntersection))
+		for host := range quorumIntersection {
+			sortedHosts = append(sortedHosts, host)
+		}
+		sort.Strings(sortedHosts)
+
+		// 选择排序后的第一个作为最健康的仲裁服务host
+		healthyHost := sortedHosts[0]
+		log.Printf("========== 仲裁服务健康分析结果 ==========")
+		log.Printf("被所有成员都连接的quorum数量: %d", len(quorumIntersection))
+		log.Printf("所有quorum (排序后): %v", sortedHosts)
+		log.Printf("✅ 最健康的仲裁服务host: %s", healthyHost)
+	} else {
+		log.Printf("========== 仲裁服务健康分析结果 ==========")
+		log.Printf("⚠️ 没有找到被所有成员都连接的quorum")
+	}
+}
+
+// findQuorumIntersection 找到被所有成员都连接的quorum（交集）
+func findQuorumIntersection(memberConnections map[uint64]map[string]time.Time, memberIDMap map[uint64]*etcdserverpb.Member) map[string]bool {
+	if len(memberConnections) == 0 {
+		return nil
+	}
+
+	// 首先获取所有成员都有的连接（取交集）
+	// 先从第一个成员开始
+	var intersection map[string]bool
+	for memberID := range memberConnections {
+		if intersection == nil {
+			// 初始化为第一个成员的连接列表
+			intersection = make(map[string]bool)
+			for host := range memberConnections[memberID] {
+				intersection[host] = true
+			}
+		} else {
+			// 与后续成员的连接取交集
+			currentConns := memberConnections[memberID]
+			for host := range intersection {
+				if _, exists := currentConns[host]; !exists {
+					delete(intersection, host)
+				}
+			}
+		}
+	}
+
+	return intersection
 }
 
 // Heartbeat 修正版：心跳处理核心逻辑
@@ -255,9 +444,10 @@ func (s *discoveryServer) startHeartbeatChecker(node *QuorumNode) {
 				log.Printf("创建etcd客户端失败，无法写入KV删除标记：%v", err)
 			} else {
 				defer etcdClient.Close()
-				// Key格式：/quorum/conns/${memberid}/remove/${host}
-				removeKey := fmt.Sprintf("/quorum/conns/%d/remove/%s", LocalMemberID, node.QuorumHost)
-				removeValue := "1"
+			// Key格式：/quorum/conns/${memberid}/remove/${host}
+			removeKey := fmt.Sprintf("/quorum/conns/%d/remove/%s", LocalMemberID, node.QuorumHost)
+			// Value设置为写入时的时间戳
+			removeValue := time.Now().Format("2006-01-02 15:04:05.000")
 
 				putCtx, putCancel := context.WithTimeout(context.Background(), etcdPutTimeout)
 				defer putCancel()
@@ -267,6 +457,8 @@ func (s *discoveryServer) startHeartbeatChecker(node *QuorumNode) {
 					log.Printf("向etcd写入KV删除标记失败，Key：%s，错误：%v", removeKey, err)
 				} else {
 					log.Printf("向etcd写入KV删除标记成功，Key：%s，etcd版本号：%d", removeKey, putResp.Header.Revision)
+					// 写入KV成功后，读取所有KV数据并显示，同时获取集群成员列表
+					ReadAndDisplayQuorumKeys(context.Background())
 				}
 			}
 
@@ -275,3 +467,4 @@ func (s *discoveryServer) startHeartbeatChecker(node *QuorumNode) {
 		node.mu.Unlock()
 	}
 }
+
